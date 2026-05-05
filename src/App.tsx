@@ -20,7 +20,9 @@ import {
   Search,
   X,
   PhoneCall,
-  Languages
+  Languages,
+  User as UserIcon,
+  LogOut
 } from 'lucide-react';
 import { 
   BarChart, 
@@ -39,6 +41,9 @@ import { twMerge } from 'tailwind-merge';
 import { Language, ProfileType, ScheduledMedicine, MedicineStatus } from './types';
 import { TRANSLATIONS, SYMPTOMS, MEDICINES, SYMPTOM_SETS } from './constants';
 import { runDiagnosis, getRiskLevel, getRiskPercent, DiagnosisResult } from './lib/medical-logic';
+import { auth, db, signInWithGoogle, handleFirestoreError, OperationType } from './lib/firebase';
+import { onAuthStateChanged, User, signOut } from 'firebase/auth';
+import { doc, getDoc, setDoc, onSnapshot, collection, writeBatch, serverTimestamp, deleteDoc } from 'firebase/firestore';
 
 // Utility for tailwind classes
 function cn(...inputs: ClassValue[]) {
@@ -48,6 +53,11 @@ function cn(...inputs: ClassValue[]) {
 // --- Main App Component ---
 
 export default function App() {
+  // Auth State
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [profileLoaded, setProfileLoaded] = useState(false);
+
   // Persistence States
   const [hasStarted, setHasStarted] = useState(() => {
     return localStorage.getItem('hm_started') === 'true';
@@ -84,6 +94,85 @@ export default function App() {
 
   // Translations helper
   const t = (key: string) => TRANSLATIONS[language || Language.EN]?.[key] || key;
+
+  // Firebase Auth Observer
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setAuthLoading(false);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Fetch/Sync User Data from Firestore
+  useEffect(() => {
+    if (!user) return;
+
+    const userRef = doc(db, 'users', user.uid);
+    
+    // Initial fetch of profile data
+    const unsubscribeProfile = onSnapshot(userRef, (snapshot) => {
+      if (snapshot.exists()) {
+        const data = snapshot.data();
+        if (data.language) setLanguage(data.language as Language);
+        if (data.profile) setProfile(data.profile as ProfileType);
+        if (data.knownAllergies) setAllergies(data.knownAllergies.join(', '));
+        setProfileLoaded(true);
+      } else {
+        // Init profile in Firestore if it doesn't exist
+        setDoc(userRef, {
+          uid: user.uid,
+          email: user.email,
+          displayName: user.displayName,
+          language: language || Language.EN,
+          profile: profile,
+          knownAllergies: allergies ? allergies.split(',').map(s => s.trim()) : [],
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        }).then(() => setProfileLoaded(true))
+          .catch(err => handleFirestoreError(err, OperationType.CREATE, `users/${user.uid}`));
+      }
+    }, (err) => handleFirestoreError(err, OperationType.GET, `users/${user.uid}`));
+
+    // Sync Medicines
+    const medsRef = collection(db, 'users', user.uid, 'medicines');
+    const unsubscribeMeds = onSnapshot(medsRef, (snapshot) => {
+      const remoteMeds = snapshot.docs.map(doc => doc.data() as ScheduledMedicine);
+      if (remoteMeds.length > 0) {
+        setScheduledMeds(remoteMeds);
+      }
+    }, (err) => handleFirestoreError(err, OperationType.GET, `users/${user.uid}/medicines`));
+
+    return () => {
+      unsubscribeProfile();
+      unsubscribeMeds();
+    };
+  }, [user]);
+
+  // Sync state TO Firestore
+  useEffect(() => {
+    if (!user || !profileLoaded) {
+      if (!user) localStorage.setItem('hm_lang', language || '');
+      return;
+    }
+    
+    const userRef = doc(db, 'users', user.uid);
+    setDoc(userRef, {
+      language,
+      profile,
+      knownAllergies: allergies ? allergies.split(',').map(s => s.trim()) : [],
+      updatedAt: serverTimestamp()
+    }, { merge: true }).catch(err => handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`));
+  }, [user, language, profile, allergies]);
+
+  useEffect(() => {
+    if (!user) {
+      localStorage.setItem('hm_meds', JSON.stringify(scheduledMeds));
+      return;
+    }
+    // We don't bulk sync meds on every change to avoid loops, 
+    // only update individual meds in their respective handlers.
+  }, [scheduledMeds, user]);
 
   // Effects for persistence
   useEffect(() => {
@@ -137,8 +226,9 @@ export default function App() {
   }, [scheduledMeds]);
 
   // Derived Values
-  const riskLevel = getRiskLevel(selectedSymptoms);
-  const riskPercent = getRiskPercent(selectedSymptoms);
+  const hasInput = selectedSymptoms.length > 0 || (allergies?.trim().length > 0);
+  const riskLevel = getRiskLevel(selectedSymptoms, allergies?.trim().length > 0);
+  const riskPercent = getRiskPercent(selectedSymptoms, allergies?.trim().length > 0);
   
   const hasDoseDue = useMemo(() => {
     const now = new Date();
@@ -187,64 +277,190 @@ export default function App() {
       logs: [],
       createdAt: Date.now()
     };
-    setScheduledMeds(prev => [...prev, newMed]);
+    
+    if (user) {
+      const medRef = doc(db, 'users', user.uid, 'medicines', newMed.id);
+      setDoc(medRef, newMed).catch(err => handleFirestoreError(err, OperationType.CREATE, `users/${user.uid}/medicines/${newMed.id}`));
+    } else {
+      setScheduledMeds(prev => [...prev, newMed]);
+    }
   };
 
   const markMedicineTaken = (id: string) => {
-    setScheduledMeds(prev => prev.map(m => {
+    const updateLogs = (meds: ScheduledMedicine[]) => meds.map(m => {
       if (m.id === id) {
-        return {
+        const updated = {
           ...m,
-          logs: [...m.logs, { timestamp: Date.now(), status: 'taken' }]
+          logs: [...m.logs, { timestamp: Date.now(), status: 'taken' as const }]
         };
+        if (user) {
+          const medRef = doc(db, 'users', user.uid, 'medicines', m.id);
+          setDoc(medRef, updated, { merge: true }).catch(err => handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}/medicines/${m.id}`));
+        }
+        return updated;
       }
       return m;
-    }));
+    });
+    setScheduledMeds(updateLogs);
+  };
+
+  const deleteMedicine = (id: string) => {
+    if (user) {
+      const medRef = doc(db, 'users', user.uid, 'medicines', id);
+      deleteDoc(medRef).catch(err => handleFirestoreError(err, OperationType.DELETE, `users/${user.uid}/medicines/${id}`));
+    }
+    setScheduledMeds(prev => prev.filter(m => m.id !== id));
+  };
+
+  const handleLogout = async () => {
+    try {
+      await signOut(auth);
+      
+      // Clear localStorage
+      localStorage.removeItem('hm_started');
+      localStorage.removeItem('hm_lang');
+      localStorage.removeItem('hm_meds');
+      localStorage.removeItem('hm_profile');
+      localStorage.removeItem('hm_allergies');
+      
+      // Reset React State
+      setHasStarted(false);
+      setLanguage(null);
+      setProfile('general');
+      setAllergies('');
+      setScheduledMeds([]);
+      setActiveTab('symptoms');
+      setSelectedSymptoms([]);
+      setDiagnosisResults([]);
+      setShowResults(false);
+      setSearchQuery('');
+      setProfileLoaded(false);
+      
+    } catch (err) {
+      console.error("Error during logout:", err);
+    }
   };
 
   // --- Views ---
 
+  if (authLoading) {
+    return (
+      <div className="fixed inset-0 bg-white flex items-center justify-center z-[70]">
+        <motion.div 
+          animate={{ scale: [1, 1.1, 1], opacity: [0.5, 1, 0.5] }}
+          transition={{ duration: 1.5, repeat: Infinity }}
+          className="w-16 h-16 bg-[#0F6E56] rounded-full flex items-center justify-center"
+        >
+          <Heart className="w-8 h-8 text-white fill-white" />
+        </motion.div>
+      </div>
+    );
+  }
+
+  // --- 1. Sign In Page ---
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center p-6 relative overflow-hidden">
+        <div className="absolute top-[-10%] left-[-10%] w-[40%] h-[40%] bg-[#0F6E56]/5 rounded-full blur-[100px]" />
+        <div className="absolute bottom-[-10%] right-[-10%] w-[40%] h-[40%] bg-[#0F6E56]/5 rounded-full blur-[100px]" />
+        
+        <motion.div 
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="w-full max-w-md bg-white rounded-[40px] shadow-2xl p-10 relative z-10 border border-slate-100"
+        >
+          <div className="flex flex-col items-center text-center space-y-8">
+            <motion.div 
+              animate={{ rotate: [0, 5, 0, -5, 0] }}
+              transition={{ duration: 4, repeat: Infinity }}
+              className="w-20 h-20 bg-[#0F6E56] rounded-[24px] flex items-center justify-center shadow-lg shadow-[#0F6E56]/20"
+            >
+              <Heart className="w-10 h-10 text-white fill-white" />
+            </motion.div>
+            
+            <div className="space-y-2">
+              <h1 className="text-4xl font-black text-slate-900 tracking-tighter">HealthMate</h1>
+              <p className="text-slate-500 font-medium leading-relaxed max-w-xs mx-auto">
+                Step into a smarter way of managing your daily health and well-being.
+              </p>
+            </div>
+
+            <div className="w-full pt-4 space-y-4">
+              <button 
+                onClick={signInWithGoogle}
+                className="w-full py-4 rounded-2xl bg-[#0F6E56] text-white text-lg font-bold shadow-xl shadow-[#0F6E56]/20 hover:bg-[#0D5F4A] transition-all hover:scale-[1.02] active:scale-95 flex items-center justify-center gap-3"
+              >
+                <svg className="w-6 h-6 bg-white rounded-full p-1" viewBox="0 0 24 24">
+                  <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
+                  <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
+                  <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/>
+                  <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/>
+                </svg>
+                Continue with Google
+              </button>
+            </div>
+          </div>
+        </motion.div>
+      </div>
+    );
+  }
+
+  // --- 2. Welcome / Get Started Page ---
   if (!hasStarted) {
     return (
       <motion.div 
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
-        transition={{ duration: 0.8 }}
+        transition={{ duration: 1 }}
         className="fixed inset-0 bg-white flex flex-col items-center justify-center p-6 z-[60]"
       >
-        <div className="flex flex-col items-center text-center space-y-8 max-w-md w-full">
-          {/* Heartbeat Logo */}
+        <div className="flex flex-col items-center text-center space-y-12 max-w-md w-full">
           <motion.div
             animate={{ scale: [1, 1.06, 1] }}
             transition={{ duration: 2, repeat: Infinity, ease: "easeInOut" }}
-            className="w-32 h-32 bg-[#0F6E56] rounded-full flex items-center justify-center shadow-2xl shadow-[#0F6E56]/20"
+            className="w-24 h-24 bg-[#0F6E56] rounded-[32px] flex items-center justify-center shadow-2xl shadow-[#0F6E56]/20"
           >
-            <svg viewBox="0 0 24 24" className="w-16 h-16 text-white" fill="currentColor">
-              <path d="M19 11h-4V7c0-1.1-.9-2-2-2h-2c-1.1 0-2 .9-2 2v4H5c-1.1 0-2 .9-2 2v2c0 1.1.9 2 2 2h4v4c0 1.1.9 2 2 2h2c1.1 0 2-.9 2-2v-4h4c1.1 0 2-.9 2-2v-2c0-1.1-.9-2-2-2zm-6 4c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1z" />
-              <path d="M12 11.5c.3 0 .5.2.5.5s-.2.5-.5.5-.5-.2-.5-.5.2-.5.5-.5z" fill="none" />
-              {/* Integrated Heart in Cross */}
-              <path d="M12 15.5s-2-1.5-2-2.5c0-.8.7-1.5 1.5-1.5.4 0 .8.2 1 .5.2-.3.6-.5 1-.5.8 0 1.5.7 1.5 1.5 0 1-2 2.5-2 2.5z" stroke="white" strokeWidth="0.5" />
-            </svg>
+            <Heart className="w-12 h-12 text-white fill-white" />
           </motion.div>
 
-          <div className="space-y-2">
-            <h1 className="text-5xl font-black tracking-tighter text-[#0F6E56]">
-              HealthMate
+          <div className="space-y-4">
+            <h1 className="text-4xl font-black tracking-tighter text-slate-900">
+              Welcome, <span className="text-[#0F6E56]">{user?.displayName?.split(' ')[0] || 'User'}</span>!
             </h1>
-            <p className="text-lg font-normal text-gray-500">
-              Welcome to HealthMate
-            </p>
-            <p className="text-sm text-gray-400 max-w-xs mx-auto">
-              Your personal health assistant — symptom checker, medicine reminders, and more.
+            <p className="text-slate-500 max-w-xs mx-auto leading-relaxed">
+              Your health journey starts here. Let's set up your profile and get you organized.
             </p>
           </div>
 
-          <button 
-            onClick={() => setHasStarted(true)}
-            className="w-full max-w-[320px] py-4 rounded-full bg-[#0F6E56] text-white text-lg font-semibold shadow-xl shadow-[#0F6E56]/10 hover:bg-[#0D5F4A] transition-all active:scale-95"
-          >
-            Get Started
-          </button>
+          <div className="grid grid-cols-2 gap-4 w-full">
+            <div className="p-6 rounded-[32px] bg-slate-50 border border-slate-100 flex flex-col items-center gap-3">
+              <div className="w-10 h-10 bg-white rounded-2xl flex items-center justify-center shadow-sm">
+                <Stethoscope className="w-5 h-5 text-[#0F6E56]" />
+              </div>
+              <p className="text-xs font-bold text-slate-800 text-center leading-tight">Smart Diagnosis</p>
+            </div>
+            <div className="p-6 rounded-[32px] bg-slate-50 border border-slate-100 flex flex-col items-center gap-3">
+              <div className="w-10 h-10 bg-white rounded-2xl flex items-center justify-center shadow-sm">
+                <Clock className="w-5 h-5 text-[#0F6E56]" />
+              </div>
+              <p className="text-xs font-bold text-slate-800 text-center leading-tight">Daily Reminders</p>
+            </div>
+          </div>
+
+          <div className="w-full max-w-[320px] space-y-4">
+            <button 
+              onClick={() => setHasStarted(true)}
+              className="w-full py-4 rounded-full bg-[#0F6E56] text-white text-lg font-bold shadow-xl shadow-[#0F6E56]/20 hover:bg-[#0D5F4A] transition-all active:scale-95"
+            >
+              Get Started
+            </button>
+            <button 
+              onClick={handleLogout}
+              className="text-[10px] text-slate-400 font-black uppercase tracking-[0.2em] hover:text-red-500 transition-colors"
+            >
+              Sign Out
+            </button>
+          </div>
         </div>
       </motion.div>
     );
@@ -362,6 +578,27 @@ export default function App() {
             >
               {language.toUpperCase()}
             </button>
+
+            {user ? (
+              <div className="flex items-center gap-2 pl-2 border-l border-white/20">
+                <img src={user.photoURL || ''} alt="" className="w-8 h-8 rounded-full border border-white/40" />
+                <button 
+                  onClick={handleLogout}
+                  className="p-2 hover:bg-white/10 rounded-lg transition-colors"
+                  title="Sign Out"
+                >
+                  <LogOut className="w-5 h-5" />
+                </button>
+              </div>
+            ) : (
+              <button 
+                onClick={signInWithGoogle}
+                className="bg-white text-[#0F6E56] px-4 py-1.5 rounded-full text-xs font-bold hover:bg-white/90 transition-all flex items-center gap-2"
+              >
+                <UserIcon className="w-4 h-4" />
+                Sign In
+              </button>
+            )}
           </div>
         </div>
       </nav>
@@ -419,7 +656,7 @@ export default function App() {
                 </section>
 
                 {/* Risk Meter */}
-                {selectedSymptoms.length > 0 ? (
+                {hasInput ? (
                   <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm">
                     <h3 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-6">Live Risk Indicator</h3>
                     <div className="relative py-6">
@@ -537,10 +774,10 @@ export default function App() {
 
                   <button 
                     onClick={handleDiagnosis}
-                    disabled={selectedSymptoms.length === 0}
+                    disabled={!hasInput}
                     className={cn(
                       "w-full py-4 rounded-xl text-sm font-bold transition-all flex items-center justify-center gap-2 shadow-md",
-                      selectedSymptoms.length > 0 
+                      hasInput 
                         ? "bg-[#0F6E56] text-white hover:bg-[#0D5F4A] active:scale-[0.99]" 
                         : "bg-slate-100 text-slate-400 cursor-not-allowed"
                     )}
@@ -703,14 +940,22 @@ export default function App() {
                             <h3 className="text-sm font-bold text-slate-800 group-hover:text-[#0F6E56] transition-colors">{med.name}</h3>
                             <p className="text-[10px] text-slate-400 mt-0.5 font-bold uppercase tracking-widest">{med.frequency}</p>
                           </div>
-                          <span className={cn(
-                            "px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-tighter",
-                            status === 'taken' ? "bg-green-100 text-green-600" :
-                            status === 'missed' ? "bg-red-100 text-red-600 animate-pulse" :
-                            "bg-slate-100 text-slate-400"
-                          )}>
-                            {t(status)}
-                          </span>
+                          <div className="flex flex-col items-end gap-2">
+                            <span className={cn(
+                              "px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-tighter",
+                              status === 'taken' ? "bg-green-100 text-green-600" :
+                              status === 'missed' ? "bg-red-100 text-red-600 animate-pulse" :
+                              "bg-slate-100 text-slate-400"
+                            )}>
+                              {t(status)}
+                            </span>
+                            <button 
+                              onClick={() => deleteMedicine(med.id)}
+                              className="p-1.5 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all opacity-0 group-hover:opacity-100"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
 
                         <div className="flex flex-wrap gap-x-4 gap-y-2 items-center text-xs text-slate-500 font-medium mb-6">

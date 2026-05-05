@@ -73,7 +73,7 @@ export function runDiagnosis(
   return results.slice(0, 3);
 }
 
-export function getRiskLevel(selectedSymptoms: string[]): 'none' | 'low' | 'moderate' | 'high' {
+export function getRiskLevel(selectedSymptoms: string[], hasAllergies: boolean = false): 'none' | 'low' | 'moderate' | 'high' {
   const highRisk = ["Chest Pain", "Shortness of Breath", "Fainting", "Rapid Heartbeat", "Skin Yellowing"];
   const moderateRisk = ["Fever", "Dizziness", "Rash", "Vomiting", "Eye Redness", "Swollen Glands"];
 
@@ -82,12 +82,12 @@ export function getRiskLevel(selectedSymptoms: string[]): 'none' | 'low' | 'mode
 
   if (highCount >= 1) return "high";
   if (modCount >= 2) return "moderate";
-  if (selectedSymptoms.length > 0) return "low";
+  if (selectedSymptoms.length > 0 || hasAllergies) return "low";
   return "none";
 }
 
-export function getRiskPercent(selectedSymptoms: string[]): number {
-  const level = getRiskLevel(selectedSymptoms);
+export function getRiskPercent(selectedSymptoms: string[], hasAllergies: boolean = false): number {
+  const level = getRiskLevel(selectedSymptoms, hasAllergies);
   if (level === "high") return 85;
   if (level === "moderate") return 50;
   if (level === "low") return 20;

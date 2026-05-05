@@ -1,0 +1,54 @@
+{
+  "entities": {
+    "User": {
+      "title": "User Profile",
+      "description": "User specific information including profile type and preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "language": { "type": "string", "enum": ["en", "hi", "kn"] },
+        "profile": { "type": "string", "enum": ["general", "pregnant", "senior", "child", "allergy"] },
+        "knownAllergies": { "type": "array", "items": { "type": "string" } },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email"]
+    },
+    "ScheduledMedicine": {
+      "title": "Scheduled Medicine",
+      "description": "Medicine reminders for a specific user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "dosage": { "type": "string" },
+        "frequency": { "type": "string" },
+        "doseTimes": { "type": "array", "items": { "type": "string" } },
+        "logs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "timestamp": { "type": "number" },
+              "status": { "type": "string", "enum": ["taken"] }
+            }
+          }
+        },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "name", "dosage"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User profile data."
+    },
+    "/users/{userId}/medicines/{medicineId}": {
+      "schema": "ScheduledMedicine",
+      "description": "Individual medicine schedules for a user."
+    }
+  }
+}
