@@ -1,0 +1,6 @@
+{
+  "name": "HealthMate",
+  "description": "A comprehensive multi-language health assistant with symptom checking, medicine reminders, and health reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
