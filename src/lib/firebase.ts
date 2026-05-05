@@ -1,10 +1,12 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
-import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
+import { initializeFirestore, doc, getDocFromServer } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = initializeFirestore(app, {
+  experimentalForceLongPolling: true,
+}, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 
@@ -52,14 +54,18 @@ export const signInWithGoogle = async () => {
     throw error;
   }
 };
-
 async function testConnection() {
   try {
+    // Try a simple server fetch to verify the backend is reachable
     await getDocFromServer(doc(db, 'test', 'connection'));
-    console.log("Firestore connected successfully");
+    console.log("Firestore connection test: SUCCESS");
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error("Please check your Firebase configuration or internet connection.");
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('unavailable') || message.includes('offline')) {
+      console.warn("Firestore is currently unavailable or the client is offline. The app will continue in offline mode.");
+    } else if (message.includes('permission-denied') || message.includes('insufficient permissions')) {
+      // This is expected if the 'test' document doesn't exist or isn't readable
+      console.log("Firestore connection test: REACHABLE (got permission denied as expected)");
     } else {
       console.error("Firestore connection error:", error);
     }
